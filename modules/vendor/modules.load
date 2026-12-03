@@ -1,5 +1,7 @@
+os_cpu_perf_actuator.ko
 msm_sysstats.ko
 lb.ko
+dynamic_readahead.ko
 crc-itu-t.ko
 msm_show_resume_irq.ko
 mhi.ko
@@ -135,6 +137,8 @@ qcom-cpufreq-hw-debug.ko
 qcom_lpm.ko
 leds-qti-flash.ko
 leds-qti-tri-led.ko
+mi_reclaim.ko
+mi_mtmr.ko
 mi_mempool.ko
 proc_exit.ko
 binder_prio.ko
@@ -160,6 +164,7 @@ qti-glink-adc.ko
 nvmem_qfprom.ko
 mpam_arch.ko
 mpam_policy.ko
+rss_monitor.ko
 binder_gki.ko
 millet_core.ko
 millet_pkg.ko
@@ -208,7 +213,6 @@ mac80211.ko
 qrtr-smd.ko
 qrtr-mhi.ko
 sla.ko
-miwill.ko
 minet.ko
 miicmpfilter.ko
 qca_cld3_qca6750.ko

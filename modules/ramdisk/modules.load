@@ -73,6 +73,8 @@ qti-regmap-debugfs.ko
 zram.ko
 mpbe.ko
 mi_power.ko
+node_cache.ko
+mi_wq_dynamic_priority.ko
 hwid.ko
 mi_sw_sync.ko
 qcom-i2c-pmic.ko
@@ -94,6 +96,7 @@ ufshcd-crypto-qti.ko
 qcom_scmi_vendor.ko
 qcom-scm.ko
 miev.ko
+mi_rmap_efficiency.ko
 qcom-ipcc.ko
 msm_qmp.ko
 qcom_hwspinlock.ko
@@ -116,7 +119,6 @@ icc-test.ko
 mi_memory.ko
 ufs_ffu.ko
 dump_display.ko
-kshrink_slabd.ko
 io_monitor.ko
 mi_schedule.ko
 metis.ko
