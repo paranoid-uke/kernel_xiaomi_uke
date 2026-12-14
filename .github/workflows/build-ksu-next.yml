@@ -1,0 +1,200 @@
+name: Build GKI KernelSU-Next Prebuilts
+
+on:
+  workflow_dispatch:
+    inputs:
+      gki_branch:
+        description: "AOSP kernel manifest branch"
+        required: true
+        type: string
+        default: "common-android14-6.1-2025-12"
+      ksu_ref:
+        description: "KernelSU-Next tag, branch, or commit SHA"
+        required: true
+        type: string
+        default: "v3.4.2"
+
+jobs:
+  build:
+    name: Build ${{ inputs.gki_branch }} with KernelSU-Next (${{ inputs.ksu_ref }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Setup swap space for LTO
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install dependencies and repo tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          mkdir -p "${{ github.workspace }}/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "${{ github.workspace }}/bin/repo"
+          chmod +x "${{ github.workspace }}/bin/repo"
+          echo "${{ github.workspace }}/bin" >> "$GITHUB_PATH"
+
+      - name: Sync AOSP GKI kernel source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ github.workspace }}/kernel"
+          cd "${{ github.workspace }}/kernel"
+          repo init -u https://android.googlesource.com/kernel/manifest -b "${{ inputs.gki_branch }}" --depth=1
+          for attempt in 1 2 3 4 5; do
+            if repo sync -c --no-tags --no-clone-bundle -j"$(nproc)"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "repo sync failed after 5 attempts" >&2
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
+
+      - name: Export build timestamp and user/host for Kleaf
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${{ github.workspace }}/kernel"
+          EPOCH="$(git -C common log -1 --format=%ct)"
+          STAMP="$(date -u -d "@${EPOCH}" '+%a %b %d %H:%M:%S UTC %Y')"
+          cat >> common/build.config.gki.aarch64 <<EOF
+
+          export SOURCE_DATE_EPOCH="${EPOCH}"
+          export KBUILD_BUILD_TIMESTAMP="${STAMP}"
+          export KBUILD_BUILD_USER="build-user"
+          export KBUILD_BUILD_HOST="build-host"
+          EOF
+
+      - name: Integrate KernelSU-Next
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${{ github.workspace }}/kernel"
+
+          git clone https://github.com/KernelSU-Next/KernelSU-Next.git ksu-next
+          git -C ksu-next checkout "${{ inputs.ksu_ref }}"
+
+          KSU_COUNT="$(git -C ksu-next rev-list --count HEAD)"
+          KSU_VERSION="$((30000 + KSU_COUNT))"
+          KSU_TAG="$(git -C ksu-next describe --tags --abbrev=0 2>/dev/null || echo "${{ inputs.ksu_ref }}")"
+          echo "KernelSU-Next version=${KSU_VERSION} tag=${KSU_TAG}"
+
+          rm -rf common/drivers/kernelsu
+          cp -rL ksu-next/kernel common/drivers/kernelsu
+          test -f common/drivers/kernelsu/include/uapi/app_profile.h
+
+          # Pin version/tag inside Kbuild since Bazel sandbox does not expose .git
+          sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VERSION}/" common/drivers/kernelsu/Kbuild
+          sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" common/drivers/kernelsu/Kbuild
+
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' common/drivers/Makefile || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> common/drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig || \
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+
+          echo "CONFIG_KSU=y" > common/ksu_next.fragment
+          git -C common add -A
+          git -C common commit -m "Integrate KernelSU-Next"
+
+      - name: Build GKI Image and system_dlkm images
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          tools/bazel build \
+            --config=fast \
+            --defconfig_fragment=//common:ksu_next.fragment \
+            //common:kernel_aarch64 \
+            //common:kernel_aarch64_images
+
+      - name: Verify config, KSU, and GKI ABI
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          CONFIG_FILE="$(find bazel-bin/common -maxdepth 4 -name .config -type f | head -n1)"
+          echo "Using .config: $CONFIG_FILE"
+          grep -E '^#? ?CONFIG_KSU' "$CONFIG_FILE"
+          grep -qx 'CONFIG_KSU=y' "$CONFIG_FILE"
+
+          IMAGE="bazel-bin/common/kernel_aarch64/Image"
+          ls -lh "$IMAGE"
+          strings "$IMAGE" | grep -E '^Linux version ' | head -n 3
+          echo "kernelsu strings count: $(grep -ac kernelsu "$IMAGE" || true)"
+
+          SYMVERS="bazel-bin/common/kernel_aarch64/Module.symvers"
+          STG="common/android/abi_gki_aarch64.stg"
+          if [ -s "$SYMVERS" ] && [ -s "$STG" ]; then
+            awk '{print $2"\t"$1}' "$SYMVERS" | LC_ALL=C sort -u > /tmp/ours.tsv
+            awk '
+              /elf_symbol \{/ {insym=1; nm=""; crc=""; next}
+              insym && /^[[:space:]]*name:[[:space:]]*"/ {nm=$0; sub(/.*name:[[:space:]]*"/, "", nm); sub(/".*/, "", nm); next}
+              insym && /^[[:space:]]*crc:[[:space:]]*0x/ {crc=$2; next}
+              insym && /^\}/ {if (nm != "" && crc != "") print nm"\t"crc; insym=0; next}
+            ' "$STG" | LC_ALL=C sort -u > /tmp/stock.tsv
+            for f in /tmp/ours.tsv /tmp/stock.tsv; do
+              perl -F'\t' -lane 'printf "%s\t0x%08x\n", $F[0], hex($F[1]) if @F >= 2' "$f" \
+                | LC_ALL=C sort -u > "$f.norm" && mv "$f.norm" "$f"
+            done
+            LC_ALL=C join -t $'\t' -1 1 -2 1 /tmp/ours.tsv /tmp/stock.tsv > /tmp/joined.tsv
+            compared=$(wc -l < /tmp/joined.tsv)
+            drifted=$(awk -F'\t' '$2!=$3' /tmp/joined.tsv | wc -l)
+            echo "ABI check: $compared symbols compared against stock GKI, $drifted differ"
+            if [ "$drifted" -gt 0 ]; then
+              awk -F'\t' '$2!=$3 {printf "  %s ours=%s stock=%s\n", $1,$2,$3}' /tmp/joined.tsv | head -n 30
+              exit 1
+            fi
+          fi
+
+      - name: Stage prebuilts (kernel + modules/system)
+        shell: bash
+        run: |
+          set -euo pipefail
+          KERNEL_DIR="${{ github.workspace }}/kernel"
+          OUT_DIR="${{ github.workspace }}/prebuilts-out"
+          mkdir -p "$OUT_DIR/modules/system/flatten" "$OUT_DIR/sys_erofs" "$OUT_DIR/flat_erofs"
+
+          cp "$KERNEL_DIR/bazel-bin/common/kernel_aarch64/Image" "$OUT_DIR/kernel"
+
+          SYS_IMG="$(find -L "$KERNEL_DIR/bazel-bin/common" -maxdepth 4 -name 'system_dlkm.erofs.img' | head -n1)"
+          FLAT_IMG="$(find -L "$KERNEL_DIR/bazel-bin/common" -maxdepth 4 -name 'system_dlkm.flatten.erofs.img' | head -n1)"
+          echo "SYS_IMG=$SYS_IMG"
+          echo "FLAT_IMG=$FLAT_IMG"
+          test -n "$SYS_IMG" && test -n "$FLAT_IMG"
+
+          fsck.erofs --extract="$OUT_DIR/sys_erofs" "$SYS_IMG"
+          fsck.erofs --extract="$OUT_DIR/flat_erofs" "$FLAT_IMG"
+
+          cp -r "$OUT_DIR/sys_erofs/lib/modules/"6.1* "$OUT_DIR/modules/system/"
+          cp -r "$OUT_DIR/flat_erofs/lib/modules/"* "$OUT_DIR/modules/system/flatten/"
+          rm -rf "$OUT_DIR/sys_erofs" "$OUT_DIR/flat_erofs"
+
+          ls -la "$OUT_DIR"
+          ls -la "$OUT_DIR/modules/system"
+          ls -la "$OUT_DIR/modules/system/flatten" | head -n 20
+
+      - name: Upload uke KernelSU-Next prebuilts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-ksu-next-prebuilts
+          path: ${{ github.workspace }}/prebuilts-out/**
+          if-no-files-found: error
+          retention-days: 14
